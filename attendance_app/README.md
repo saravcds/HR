@@ -8,10 +8,13 @@ per day), with a one-click Excel export.
 
 ```
 attendance_app/
-├── app.py              # the Streamlit application
-├── requirements.txt    # Python dependencies
+├── app.py                          # the Streamlit application
+├── sharepoint_sync.py              # Leave/WFH SharePoint fetch + parsing
+├── requirements.txt                # Python dependencies
+├── .streamlit/
+│   └── secrets.toml.example        # copy to secrets.toml and fill in
 └── assets/
-    └── logo.png         # company logo shown in the app header
+    └── logo.png                    # company logo shown in the app header
 ```
 
 ## 1. Setup in VS Code
@@ -64,9 +67,51 @@ This opens the app in your browser automatically (usually
      - Red = Absent (A)
      - Grey = Week Off (WO)
      - Yellow = Week Off but worked (WOP)
-   - Optional filters by department or employee name (in the "Filters" section)
-3. Click **"Download report as Excel"** to save a formatted `.xlsx` copy of
+     - Purple = Work From Home (WFH), from the SharePoint sync
+     - Blue = Leave (EL/SL/RH/...), from the SharePoint sync
+   - Optional filters by department, employee name, or status (Present /
+     Absent / WFH / Leave) in the "Filters" section
+3. Click **"🔄 Sync Leave & WFH from SharePoint"** to pull in that week's
+   Leave Tracker and WFH Monthly Intimation data from SharePoint and overlay
+   it onto the grid — leave days show the leave type (EL/SL/RH/...) in blue,
+   WFH days show "WFH" in purple. See **SharePoint sync setup** below before
+   using this the first time.
+4. Click **"Download report as Excel"** to save a formatted `.xlsx` copy of
    the (filtered) report to your computer.
+
+## SharePoint sync setup (one-time)
+
+The Sync button reads `Leave Tracker.xlsx` and
+`WFH_Monthly_Intimation_Tracker.xlsx` from the `AttendanceLeaves` SharePoint
+site, using your own Microsoft 365 sign-in (a device-code login prompt
+appears each time you click Sync — no password is stored anywhere).
+
+This requires a lightweight Azure AD app registration (no client secret):
+
+1. Go to [entra.microsoft.com](https://entra.microsoft.com) → **App
+   registrations** → **New registration**. Name it anything (e.g.
+   `Attendance App`), leave the redirect URI blank, and register.
+2. Under **Authentication**, enable **"Allow public client flows"** → Yes →
+   Save.
+3. Under **API permissions**, add **Microsoft Graph → Delegated →
+   Sites.Read.All** and **Files.Read.All**. If your tenant requires admin
+   consent for these, an admin needs to click **"Grant admin consent"** once.
+4. Copy the **Application (client) ID** and **Directory (tenant) ID** from
+   the app's Overview page.
+5. In the project folder, copy `.streamlit/secrets.toml.example` to
+   `.streamlit/secrets.toml` and paste in those two IDs:
+   ```toml
+   [sharepoint]
+   client_id = "your-client-id-here"
+   tenant_id = "your-tenant-id-here"
+   ```
+   `.streamlit/secrets.toml` is gitignored, so it stays local to your machine.
+
+When you click **Sync**, the app will show a Microsoft sign-in code and a
+link — open the link in a browser, enter the code, and sign in. Once
+approved, the app fetches both files and merges them into the grid for the
+currently loaded week only. The result stays applied while you filter or
+re-download until you upload a different week or click Sync again.
 
 ## 4. Using Claude Code inside VS Code to customize this app
 

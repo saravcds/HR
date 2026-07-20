@@ -20,6 +20,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+import sharepoint_sync
+
 # --------------------------------------------------------------------------
 # PAGE CONFIG
 # --------------------------------------------------------------------------
@@ -29,6 +31,20 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+# --------------------------------------------------------------------------
+# SHAREPOINT CONFIG
+# --------------------------------------------------------------------------
+SP_HOSTNAME = "cdigisol.sharepoint.com"
+SP_SITE_PATH = "/sites/AttendanceLeaves"
+SP_LEAVE_FILE = "Leave Tracker.xlsx"
+SP_WFH_FILE = "WFH_Monthly_Intimation_Tracker.xlsx"
+
+try:
+    SP_CLIENT_ID = st.secrets["sharepoint"]["client_id"]
+    SP_TENANT_ID = st.secrets["sharepoint"]["tenant_id"]
+except Exception:
+    SP_CLIENT_ID, SP_TENANT_ID = "", ""
 
 
 def _load_logo_b64() -> str:
@@ -129,9 +145,6 @@ st.markdown(
             margin: 0.3rem 0 0 0;
             font-size: 0.92rem;
         }
-        .report-header {
-            margin-bottom: 1.5rem;
-        }
         .metric-card {
             background: #f7f7f8;
             border: 1px solid #e6e6e8;
@@ -165,19 +178,26 @@ st.markdown(
 _logo_img = (
     f'<img src="data:image/png;base64,{LOGO_B64}" height="44" />' if LOGO_B64 else '<span style="color:#fff;font-weight:700;">CDS</span>'
 )
-st.markdown(
-    f"""
-    <div class="corp-banner">
-        <div class="logo-chip">{_logo_img}</div>
-        <div class="banner-text">
-            <p class="eyebrow">CDS &middot; Human Resources</p>
-            <h2>Weekly Attendance Report</h2>
-            <p>Upload the weekly attendance export to view a clean, consolidated status grid.</p>
+
+
+def render_banner(subtitle: str):
+    banner_placeholder.markdown(
+        f"""
+        <div class="corp-banner">
+            <div class="logo-chip">{_logo_img}</div>
+            <div class="banner-text">
+                <p class="eyebrow">CDS &middot; Human Resources</p>
+                <h2>Weekly Attendance Report</h2>
+                <p>{subtitle}</p>
+            </div>
         </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+banner_placeholder = st.empty()
+render_banner("Upload the weekly attendance export to view a clean, consolidated status grid.")
 
 st.divider()
 
@@ -306,6 +326,11 @@ def style_status_cell(val):
         return "background-color:#fff3cd;color:#8a6400;font-weight:600;text-align:center;"
     if val in ("WO", "HO"):
         return "background-color:#eef0f2;color:#666666;text-align:center;"
+    if val == "WFH":
+        return "background-color:#e6e0fa;color:#5b3fa0;font-weight:600;text-align:center;"
+    if val and val != "NAN":
+        # Leave type codes from the Leave Tracker (EL, SL, RH, ...)
+        return "background-color:#dbe9fb;color:#1e5b9c;font-weight:600;text-align:center;"
     return "text-align:center;"
 
 
@@ -350,10 +375,14 @@ def build_excel(df: pd.DataFrame, meta: dict) -> bytes:
     fill_a = PatternFill("solid", fgColor="FBDADA")
     fill_wo = PatternFill("solid", fgColor="EEF0F2")
     fill_wop = PatternFill("solid", fgColor="FFF3CD")
+    fill_wfh = PatternFill("solid", fgColor="E6E0FA")
+    fill_leave = PatternFill("solid", fgColor="DBE9FB")
     font_p = Font(color="146C3A", bold=True)
     font_a = Font(color="A02323", bold=True)
     font_wo = Font(color="666666")
     font_wop = Font(color="8A6400", bold=True)
+    font_wfh = Font(color="5B3FA0", bold=True)
+    font_leave = Font(color="1E5B9C", bold=True)
 
     for i, (_, row) in enumerate(df.iterrows(), start=header_row_idx + 1):
         for j, h in enumerate(headers, start=1):
@@ -371,6 +400,10 @@ def build_excel(df: pd.DataFrame, meta: dict) -> bytes:
                     cell.fill, cell.font = fill_wop, font_wop
                 elif v in ("WO", "HO"):
                     cell.fill, cell.font = fill_wo, font_wo
+                elif v == "WFH":
+                    cell.fill, cell.font = fill_wfh, font_wfh
+                elif v and v != "NAN":
+                    cell.fill, cell.font = fill_leave, font_leave
             else:
                 cell.alignment = Alignment(horizontal="left" if h == "Employee Name" else "center")
 
@@ -387,6 +420,22 @@ def build_excel(df: pd.DataFrame, meta: dict) -> bytes:
     wb.save(buf)
     buf.seek(0)
     return buf.getvalue()
+
+
+def apply_leave_wfh_overlay(df: pd.DataFrame, day_labels: list, day_dates: dict, overlay_map: dict) -> pd.DataFrame:
+    """Overlay synced Leave/WFH codes onto the day-by-day grid. WFH/Leave take
+    precedence over the original P/A/WO/WOP value for that employee/day."""
+    if not overlay_map:
+        return df
+    df = df.copy()
+    for label in day_labels:
+        day_date = day_dates.get(label)
+        if day_date is None:
+            continue
+        codes = df["Employee Code"].astype(str).str.strip().str.upper()
+        overlay_series = codes.map(lambda code: overlay_map.get((code, day_date)))
+        df[label] = overlay_series.combine_first(df[label])
+    return df
 
 
 # --------------------------------------------------------------------------
@@ -410,22 +459,79 @@ if uploaded_file is not None:
         st.stop()
 
     day_labels = meta["day_labels"]
+    day_dates = sharepoint_sync.resolve_week_dates(day_labels, meta["week_start"], meta["week_end"])
 
-    # ---- Report header banner ----
-    period_txt = f"Week of {meta['week_start']} to {meta['week_end']}" if meta["week_start"] else "Weekly Report"
-    st.markdown(
-        f"""
-        <div class="corp-banner report-header">
-            <div class="logo-chip">{_logo_img}</div>
-            <div class="banner-text">
-                <p class="eyebrow">Attendance Report</p>
-                <h1>{meta['company'] or 'Company'}</h1>
-                <p>{period_txt}</p>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    # ---- Apply any previously synced Leave/WFH data for this exact week ----
+    sp_sync_meta = st.session_state.get("sp_sync_meta")
+    sp_synced_for_this_week = bool(
+        sp_sync_meta
+        and sp_sync_meta["week_start"] == meta["week_start"]
+        and sp_sync_meta["week_end"] == meta["week_end"]
     )
+    if sp_synced_for_this_week:
+        df = apply_leave_wfh_overlay(df, day_labels, day_dates, st.session_state.get("sp_leave_wfh_map", {}))
+
+    # ---- Update the top banner with this week's period ----
+    period_txt = f"Week of {meta['week_start']} to {meta['week_end']}" if meta["week_start"] else "Weekly Report"
+    render_banner(period_txt)
+
+    # ---- SharePoint Leave / WFH sync ----
+    sync_col1, sync_col2 = st.columns([1, 2.4])
+    with sync_col1:
+        sync_clicked = st.button("🔄 Sync Leave & WFH from SharePoint", use_container_width=True)
+    with sync_col2:
+        if sp_synced_for_this_week:
+            st.caption(
+                f"✅ Last synced {sp_sync_meta['synced_at']} — "
+                f"{sp_sync_meta['leave_count']} leave entries, {sp_sync_meta['wfh_count']} WFH entries applied for this week."
+            )
+        else:
+            st.caption("Not yet synced for this week. Click Sync to pull Leave & WFH data from SharePoint (you'll sign in with your Microsoft account).")
+
+    if sync_clicked:
+        if not SP_CLIENT_ID or not SP_TENANT_ID:
+            st.error(
+                "SharePoint isn't configured yet. Add `client_id` and `tenant_id` under a `[sharepoint]` "
+                "section in `.streamlit/secrets.toml` (see `.streamlit/secrets.toml.example`)."
+            )
+        elif not day_dates:
+            st.error(
+                "Couldn't work out this week's calendar dates from the report header "
+                f"('{meta['week_start']}' to '{meta['week_end']}'), so Leave/WFH can't be matched to a day."
+            )
+        else:
+            try:
+                with st.spinner("Starting Microsoft sign-in..."):
+                    msal_app, flow = sharepoint_sync.start_device_flow(SP_CLIENT_ID, SP_TENANT_ID)
+                st.info(flow["message"])
+                with st.spinner("Waiting for you to complete sign-in in the browser..."):
+                    token = sharepoint_sync.complete_device_flow(msal_app, flow)
+                with st.spinner("Fetching Leave Tracker and WFH Tracker from SharePoint..."):
+                    site_id = sharepoint_sync.get_site_id(token, SP_HOSTNAME, SP_SITE_PATH)
+                    leave_bytes = sharepoint_sync.fetch_file_bytes(token, site_id, SP_LEAVE_FILE)
+                    wfh_bytes = sharepoint_sync.fetch_file_bytes(token, site_id, SP_WFH_FILE)
+
+                week_dates_set = set(day_dates.values())
+                leave_map = sharepoint_sync.parse_leave_tracker(leave_bytes, week_dates_set)
+                wfh_map = sharepoint_sync.parse_wfh_tracker(wfh_bytes, week_dates_set)
+
+                merged_map = {key: code for key, code in leave_map.items()}
+                merged_map.update(wfh_map)  # WFH takes precedence if both exist for the same day
+
+                st.session_state["sp_leave_wfh_map"] = merged_map
+                st.session_state["sp_sync_meta"] = {
+                    "week_start": meta["week_start"],
+                    "week_end": meta["week_end"],
+                    "leave_count": len(leave_map),
+                    "wfh_count": len(wfh_map),
+                    "synced_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+                }
+                st.success(f"Synced: {len(leave_map)} leave entries and {len(wfh_map)} WFH entries applied for this week.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Sync failed: {e}")
+
+    st.write("")
 
     # ---- Summary metrics ----
     total_employees = len(df)
@@ -452,7 +558,7 @@ if uploaded_file is not None:
         dept_options = ["All"] + sorted(df["Department"].dropna().unique().tolist())
         selected_dept = st.selectbox("Department", dept_options)
         name_search = st.text_input("Search by employee name")
-        status_options = ["Present", "Absent"]
+        status_options = ["Present", "Absent", "WFH", "Leave"]
         selected_statuses = st.multiselect("Status", status_options)
 
     filtered_df = df.copy()
@@ -461,11 +567,19 @@ if uploaded_file is not None:
     if name_search:
         filtered_df = filtered_df[filtered_df["Employee Name"].str.contains(name_search, case=False, na=False)]
     if selected_statuses and day_labels:
-        status_codes = {"Present": "P", "Absent": "A"}
-        codes = [status_codes[s] for s in selected_statuses]
         day_upper = filtered_df[day_labels].apply(lambda col: col.str.upper())
-        row_mask = day_upper.isin(codes).any(axis=1)
-        filtered_df = filtered_df[row_mask]
+        known_other_codes = {"", "NAN", "P", "A", "WO", "HO", "WOP", "WFH"}
+        status_masks = {
+            "Present": day_upper == "P",
+            "Absent": day_upper == "A",
+            "WFH": day_upper == "WFH",
+            "Leave": ~day_upper.isin(known_other_codes),  # any other non-blank code, e.g. EL/SL/RH
+        }
+        combined_mask = None
+        for s in selected_statuses:
+            row_match = status_masks[s].any(axis=1)
+            combined_mask = row_match if combined_mask is None else (combined_mask | row_match)
+        filtered_df = filtered_df[combined_mask]
 
     # ---- Data table ----
     display_cols = ["Employee Name", "Employee Code", "Department"] + day_labels
@@ -476,7 +590,10 @@ if uploaded_file is not None:
     )
     st.dataframe(styled, use_container_width=True, height=min(600, 45 + 35 * len(filtered_df)))
 
-    st.caption("P = Present  ·  A = Absent  ·  WO = Week Off  ·  WOP = Week Off (Present)")
+    st.caption(
+        "P = Present  ·  A = Absent  ·  WO = Week Off  ·  WOP = Week Off (Present)  ·  "
+        "WFH = Work From Home  ·  Other codes (EL, SL, RH, ...) = Leave type"
+    )
 
     # ---- Excel export ----
     st.write("")
