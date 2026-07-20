@@ -1,0 +1,494 @@
+"""
+CDS Weekly Attendance Report Viewer
+------------------------------------
+A Streamlit app that lets HR upload the weekly "Monthly Status Report"
+attendance export (.xls / .xlsx), parses each employee's daily
+Present/Absent status, and displays it as a clean weekly grid.
+
+Run with:
+    streamlit run app.py
+"""
+
+import base64
+import io
+import re
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+# --------------------------------------------------------------------------
+# PAGE CONFIG
+# --------------------------------------------------------------------------
+st.set_page_config(
+    page_title="CDS Attendance Report",
+    page_icon="assets/logo.png",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+
+def _load_logo_b64() -> str:
+    try:
+        with open("assets/logo.png", "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    except Exception:
+        return ""
+
+
+LOGO_B64 = _load_logo_b64()
+
+# --------------------------------------------------------------------------
+# STYLING
+# --------------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+        .main .block-container {padding-top: 1.5rem; max-width: 1200px;}
+        #MainMenu {visibility: hidden;}
+        footer {visibility: hidden;}
+
+        /* ---- Corporate banner (shared look for top banner + report banner) ---- */
+        .corp-banner {
+            position: relative;
+            display: flex;
+            align-items: center;
+            gap: 1.1rem;
+            padding: 1.4rem 2rem;
+            background:
+                radial-gradient(circle at 1px 1px, rgba(45, 212, 191, 0.16) 1px, transparent 0),
+                linear-gradient(180deg, #0b1220 0%, #101a2c 55%, #0b1220 100%);
+            background-size: 26px 26px, 100% 100%;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            box-shadow: 0 8px 24px rgba(8, 12, 24, 0.28);
+            overflow: hidden;
+        }
+        .corp-banner::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            background-image:
+                linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+            background-size: 26px 26px;
+            mask-image: linear-gradient(120deg, rgba(0,0,0,0.9) 0%, rgba(0,0,0,0.15) 65%, transparent 100%);
+            -webkit-mask-image: linear-gradient(120deg, rgba(0,0,0,0.9) 0%, rgba(0,0,0,0.15) 65%, transparent 100%);
+            pointer-events: none;
+        }
+        .corp-banner::after {
+            content: "";
+            position: absolute;
+            top: -40%;
+            right: -10%;
+            width: 60%;
+            height: 220%;
+            background: radial-gradient(circle, rgba(45, 212, 191, 0.14) 0%, transparent 70%);
+            pointer-events: none;
+        }
+        .corp-banner .logo-chip {
+            position: relative;
+            z-index: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 10px;
+            padding: 0.5rem;
+            flex-shrink: 0;
+        }
+        .corp-banner .logo-chip img {
+            display: block;
+            border-radius: 4px;
+        }
+        .corp-banner .banner-text {
+            position: relative;
+            z-index: 1;
+        }
+        .corp-banner .eyebrow {
+            color: #2dd4bf;
+            font-size: 0.72rem;
+            font-weight: 700;
+            letter-spacing: 1.6px;
+            text-transform: uppercase;
+            margin: 0 0 0.2rem 0;
+        }
+        .corp-banner h1, .corp-banner h2 {
+            color: #ffffff;
+            font-size: 1.55rem;
+            margin: 0;
+            font-weight: 700;
+            letter-spacing: 0.2px;
+        }
+        .corp-banner p {
+            color: #9aa4b8;
+            margin: 0.3rem 0 0 0;
+            font-size: 0.92rem;
+        }
+        .report-header {
+            margin-bottom: 1.5rem;
+        }
+        .metric-card {
+            background: #f7f7f8;
+            border: 1px solid #e6e6e8;
+            border-radius: 10px;
+            padding: 0.9rem 1.1rem;
+            text-align: center;
+        }
+        .metric-card .value {
+            font-size: 1.6rem;
+            font-weight: 700;
+            color: #111111;
+        }
+        .metric-card .label {
+            font-size: 0.8rem;
+            color: #6b6b6b;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .status-P {background-color: #d9f2e3 !important; color: #146c3a !important; font-weight: 600;}
+        .status-A {background-color: #fbdada !important; color: #a02323 !important; font-weight: 600;}
+        .status-WO {background-color: #eef0f2 !important; color: #666666 !important;}
+        .status-WOP {background-color: #fff3cd !important; color: #8a6400 !important;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# --------------------------------------------------------------------------
+# HEADER (logo + title)
+# --------------------------------------------------------------------------
+_logo_img = (
+    f'<img src="data:image/png;base64,{LOGO_B64}" height="44" />' if LOGO_B64 else '<span style="color:#fff;font-weight:700;">CDS</span>'
+)
+st.markdown(
+    f"""
+    <div class="corp-banner">
+        <div class="logo-chip">{_logo_img}</div>
+        <div class="banner-text">
+            <p class="eyebrow">CDS &middot; Human Resources</p>
+            <h2>Weekly Attendance Report</h2>
+            <p>Upload the weekly attendance export to view a clean, consolidated status grid.</p>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.divider()
+
+# --------------------------------------------------------------------------
+# PARSING LOGIC
+# --------------------------------------------------------------------------
+def parse_attendance(file) -> tuple[pd.DataFrame, dict]:
+    """Parse the raw attendance export into a tidy DataFrame.
+
+    The source file has an irregular layout: each employee occupies a
+    5-row block (Emp. Code/Name, Status, InTime, OutTime, Total), grouped
+    under 'Department:' section headers, with the day columns defined by
+    a 'Days' header row near the top of the sheet.
+    """
+    filename = getattr(file, "name", "uploaded_file")
+    engine = "xlrd" if filename.lower().endswith(".xls") else None
+
+    df = pd.read_excel(file, header=None, engine=engine)
+
+    # --- Report title & period -------------------------------------------------
+    title = str(df.iloc[0, 1]).strip() if pd.notna(df.iloc[0, 1]) else "Attendance Report"
+    period_raw = str(df.iloc[1, 1]).strip() if pd.notna(df.iloc[1, 1]) else ""
+    m = re.match(r"(.+?)\s+To\s+(.+)", period_raw, re.IGNORECASE)
+    week_start, week_end = (m.group(1).strip(), m.group(2).strip()) if m else ("", "")
+
+    # --- Company name ------------------------------------------------------
+    company = ""
+    for r in range(min(6, df.shape[0])):
+        for c in range(df.shape[1]):
+            val = df.iloc[r, c]
+            if isinstance(val, str) and val.strip().lower() == "company:":
+                for c2 in range(c + 1, df.shape[1]):
+                    v2 = df.iloc[r, c2]
+                    if pd.notna(v2) and str(v2).strip():
+                        company = str(v2).strip()
+                        break
+                break
+
+    # --- Locate the 'Days' header row -> day columns + labels --------------
+    days_row_idx = None
+    for r in range(df.shape[0]):
+        val = df.iloc[r, 0]
+        if isinstance(val, str) and val.strip() == "Days":
+            days_row_idx = r
+            break
+
+    day_cols, day_labels = [], []
+    if days_row_idx is not None:
+        for c in range(1, df.shape[1]):
+            v = df.iloc[days_row_idx, c]
+            if isinstance(v, str) and re.match(r"^\d+\s+\w+", v.strip()):
+                day_cols.append(c)
+                day_labels.append(v.strip())
+
+    # --- Walk the sheet, capturing Department / Employee / Status blocks ---
+    records = []
+    current_dept = ""
+    r, nrows = 0, df.shape[0]
+    while r < nrows:
+        c0 = df.iloc[r, 0]
+        if isinstance(c0, str):
+            label = c0.strip()
+
+            if label == "Department:":
+                for c2 in range(1, df.shape[1]):
+                    v2 = df.iloc[r, c2]
+                    if pd.notna(v2) and str(v2).strip():
+                        current_dept = str(v2).strip()
+                        break
+
+            elif label == "Emp. Code:":
+                emp_code = ""
+                for c2 in range(1, df.shape[1]):
+                    v2 = df.iloc[r, c2]
+                    if pd.notna(v2) and str(v2).strip() and str(v2).strip().lower() != "emp. name:":
+                        emp_code = str(v2).strip()
+                        break
+
+                emp_name, name_label_col = "", None
+                for c2 in range(df.shape[1]):
+                    v2 = df.iloc[r, c2]
+                    if isinstance(v2, str) and v2.strip() == "Emp. Name:":
+                        name_label_col = c2
+                        break
+                if name_label_col is not None:
+                    for c2 in range(name_label_col + 1, df.shape[1]):
+                        v2 = df.iloc[r, c2]
+                        if pd.notna(v2) and str(v2).strip():
+                            emp_name = str(v2).strip()
+                            break
+
+                status_row = r + 1
+                statuses = {}
+                if (
+                    status_row < nrows
+                    and isinstance(df.iloc[status_row, 0], str)
+                    and df.iloc[status_row, 0].strip() == "Status"
+                ):
+                    for label_txt, col in zip(day_labels, day_cols):
+                        v = df.iloc[status_row, col]
+                        statuses[label_txt] = str(v).strip() if pd.notna(v) else ""
+
+                rec = {"Employee Code": emp_code, "Employee Name": emp_name, "Department": current_dept}
+                rec.update(statuses)
+                records.append(rec)
+        r += 1
+
+    result_df = pd.DataFrame(records)
+    meta = {
+        "title": title,
+        "week_start": week_start,
+        "week_end": week_end,
+        "company": company,
+        "day_labels": day_labels,
+    }
+    return result_df, meta
+
+
+def style_status_cell(val):
+    val = str(val).strip().upper()
+    if val == "P":
+        return "background-color:#d9f2e3;color:#146c3a;font-weight:600;text-align:center;"
+    if val == "A":
+        return "background-color:#fbdada;color:#a02323;font-weight:600;text-align:center;"
+    if val == "WOP":
+        return "background-color:#fff3cd;color:#8a6400;font-weight:600;text-align:center;"
+    if val in ("WO", "HO"):
+        return "background-color:#eef0f2;color:#666666;text-align:center;"
+    return "text-align:center;"
+
+
+def build_excel(df: pd.DataFrame, meta: dict) -> bytes:
+    """Build a formatted .xlsx workbook mirroring the on-screen report."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Attendance"
+
+    day_labels = meta["day_labels"]
+    headers = ["Employee Code", "Employee Name", "Department"] + day_labels
+    n_cols = len(headers)
+
+    # Title rows
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=n_cols)
+    title_cell = ws.cell(row=1, column=1, value=f"{meta['company']} - Weekly Attendance Report".strip(" -"))
+    title_cell.font = Font(size=14, bold=True, color="FFFFFF")
+    title_cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 26
+    for c in range(1, n_cols + 1):
+        ws.cell(row=1, column=c).fill = PatternFill("solid", fgColor="0F0F10")
+
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=n_cols)
+    period_txt = f"Week of {meta['week_start']} to {meta['week_end']}" if meta["week_start"] else ""
+    period_cell = ws.cell(row=2, column=1, value=period_txt)
+    period_cell.font = Font(size=11, italic=True, color="444444")
+    period_cell.alignment = Alignment(horizontal="center")
+    ws.row_dimensions[2].height = 20
+
+    # Header row
+    header_row_idx = 4
+    thin = Side(style="thin", color="CCCCCC")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    for j, h in enumerate(headers, start=1):
+        cell = ws.cell(row=header_row_idx, column=j, value=h)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="222222")
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+
+    fill_p = PatternFill("solid", fgColor="D9F2E3")
+    fill_a = PatternFill("solid", fgColor="FBDADA")
+    fill_wo = PatternFill("solid", fgColor="EEF0F2")
+    fill_wop = PatternFill("solid", fgColor="FFF3CD")
+    font_p = Font(color="146C3A", bold=True)
+    font_a = Font(color="A02323", bold=True)
+    font_wo = Font(color="666666")
+    font_wop = Font(color="8A6400", bold=True)
+
+    for i, (_, row) in enumerate(df.iterrows(), start=header_row_idx + 1):
+        for j, h in enumerate(headers, start=1):
+            val = row.get(h, "")
+            cell = ws.cell(row=i, column=j, value=val)
+            cell.border = border
+            if h in day_labels:
+                cell.alignment = Alignment(horizontal="center")
+                v = str(val).strip().upper()
+                if v == "P":
+                    cell.fill, cell.font = fill_p, font_p
+                elif v == "A":
+                    cell.fill, cell.font = fill_a, font_a
+                elif v == "WOP":
+                    cell.fill, cell.font = fill_wop, font_wop
+                elif v in ("WO", "HO"):
+                    cell.fill, cell.font = fill_wo, font_wo
+            else:
+                cell.alignment = Alignment(horizontal="left" if h == "Employee Name" else "center")
+
+    # Column widths
+    ws.column_dimensions["A"].width = 16
+    ws.column_dimensions["B"].width = 28
+    ws.column_dimensions["C"].width = 22
+    for j in range(4, n_cols + 1):
+        ws.column_dimensions[get_column_letter(j)].width = 10
+
+    ws.freeze_panes = ws.cell(row=header_row_idx + 1, column=1)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# --------------------------------------------------------------------------
+# APP BODY
+# --------------------------------------------------------------------------
+uploaded_file = st.file_uploader(
+    "Upload the weekly attendance file (.xls or .xlsx)",
+    type=["xls", "xlsx"],
+    help="This is the weekly 'Monthly Status Report' export from the attendance system.",
+)
+
+if uploaded_file is not None:
+    try:
+        df, meta = parse_attendance(uploaded_file)
+    except Exception as e:
+        st.error(f"Could not parse this file. Please confirm it matches the usual weekly export format.\n\nDetails: {e}")
+        st.stop()
+
+    if df.empty:
+        st.warning("No employee records were found in this file. Please check the upload.")
+        st.stop()
+
+    day_labels = meta["day_labels"]
+
+    # ---- Report header banner ----
+    period_txt = f"Week of {meta['week_start']} to {meta['week_end']}" if meta["week_start"] else "Weekly Report"
+    st.markdown(
+        f"""
+        <div class="corp-banner report-header">
+            <div class="logo-chip">{_logo_img}</div>
+            <div class="banner-text">
+                <p class="eyebrow">Attendance Report</p>
+                <h1>{meta['company'] or 'Company'}</h1>
+                <p>{period_txt}</p>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # ---- Summary metrics ----
+    total_employees = len(df)
+    present_counts = df[day_labels].apply(lambda col: (col.str.upper() == "P").sum()).sum() if day_labels else 0
+    absent_counts = df[day_labels].apply(lambda col: (col.str.upper() == "A").sum()).sum() if day_labels else 0
+
+    m1, m2, m3, m4 = st.columns(4)
+    for col, label, value in zip(
+        (m1, m2, m3, m4),
+        ("Employees", "Departments", "Present marks", "Absent marks"),
+        (total_employees, df["Department"].nunique(), int(present_counts), int(absent_counts)),
+    ):
+        with col:
+            st.markdown(
+                f"""<div class="metric-card"><div class="value">{value}</div>
+                <div class="label">{label}</div></div>""",
+                unsafe_allow_html=True,
+            )
+
+    st.write("")
+
+    # ---- Filters ----
+    with st.expander("Filters", expanded=False):
+        dept_options = ["All"] + sorted(df["Department"].dropna().unique().tolist())
+        selected_dept = st.selectbox("Department", dept_options)
+        name_search = st.text_input("Search by employee name")
+        status_options = ["Present", "Absent"]
+        selected_statuses = st.multiselect("Status", status_options)
+
+    filtered_df = df.copy()
+    if selected_dept != "All":
+        filtered_df = filtered_df[filtered_df["Department"] == selected_dept]
+    if name_search:
+        filtered_df = filtered_df[filtered_df["Employee Name"].str.contains(name_search, case=False, na=False)]
+    if selected_statuses and day_labels:
+        status_codes = {"Present": "P", "Absent": "A"}
+        codes = [status_codes[s] for s in selected_statuses]
+        day_upper = filtered_df[day_labels].apply(lambda col: col.str.upper())
+        row_mask = day_upper.isin(codes).any(axis=1)
+        filtered_df = filtered_df[row_mask]
+
+    # ---- Data table ----
+    display_cols = ["Employee Name", "Employee Code", "Department"] + day_labels
+    styled = (
+        filtered_df[display_cols]
+        .style.map(style_status_cell, subset=day_labels)
+        .set_properties(**{"text-align": "left"}, subset=["Employee Name"])
+    )
+    st.dataframe(styled, use_container_width=True, height=min(600, 45 + 35 * len(filtered_df)))
+
+    st.caption("P = Present  ·  A = Absent  ·  WO = Week Off  ·  WOP = Week Off (Present)")
+
+    # ---- Excel export ----
+    st.write("")
+    excel_bytes = build_excel(filtered_df, meta)
+    file_label = f"Attendance_{meta['week_start']}_to_{meta['week_end']}.xlsx".replace(" ", "_") if meta["week_start"] else "Attendance_Report.xlsx"
+    st.download_button(
+        label="Download report as Excel",
+        data=excel_bytes,
+        file_name=file_label,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
+
+else:
+    st.info("Upload the weekly attendance export above to generate the report.")
