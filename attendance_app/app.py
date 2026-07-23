@@ -21,6 +21,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 import sharepoint_sync
+import greythr_sync
 
 # --------------------------------------------------------------------------
 # PAGE CONFIG
@@ -45,6 +46,27 @@ try:
     SP_TENANT_ID = st.secrets["sharepoint"]["tenant_id"]
 except Exception:
     SP_CLIENT_ID, SP_TENANT_ID = "", ""
+
+# --------------------------------------------------------------------------
+# GREYTHR CONFIG
+# --------------------------------------------------------------------------
+GT_DOMAIN = "caridigisystems.greythr.com"
+GT_DOOR_NAME = "Door 1"
+GT_PRIVATE_KEY_PATH = ".streamlit/greythr_private_key.pem"
+
+try:
+    GT_API_ID = st.secrets["greythr"]["secret_access_key"]
+except Exception:
+    GT_API_ID = ""
+
+try:
+    GT_PRIVATE_KEY_PEM = st.secrets["greythr"]["private_key_pem"]
+except Exception:
+    try:
+        with open(GT_PRIVATE_KEY_PATH, "r") as _f:
+            GT_PRIVATE_KEY_PEM = _f.read()
+    except Exception:
+        GT_PRIVATE_KEY_PEM = ""
 
 
 def _load_logo_b64() -> str:
@@ -290,7 +312,8 @@ def parse_attendance(file) -> tuple[pd.DataFrame, dict]:
                             break
 
                 status_row = r + 1
-                statuses = {}
+                in_row, out_row = r + 2, r + 3
+                statuses, in_times, out_times = {}, {}, {}
                 if (
                     status_row < nrows
                     and isinstance(df.iloc[status_row, 0], str)
@@ -299,9 +322,27 @@ def parse_attendance(file) -> tuple[pd.DataFrame, dict]:
                     for label_txt, col in zip(day_labels, day_cols):
                         v = df.iloc[status_row, col]
                         statuses[label_txt] = str(v).strip() if pd.notna(v) else ""
+                if (
+                    in_row < nrows
+                    and isinstance(df.iloc[in_row, 0], str)
+                    and df.iloc[in_row, 0].strip() == "InTime"
+                ):
+                    for label_txt, col in zip(day_labels, day_cols):
+                        v = df.iloc[in_row, col]
+                        in_times[f"__IN__{label_txt}"] = str(v).strip() if pd.notna(v) else ""
+                if (
+                    out_row < nrows
+                    and isinstance(df.iloc[out_row, 0], str)
+                    and df.iloc[out_row, 0].strip() == "OutTime"
+                ):
+                    for label_txt, col in zip(day_labels, day_cols):
+                        v = df.iloc[out_row, col]
+                        out_times[f"__OUT__{label_txt}"] = str(v).strip() if pd.notna(v) else ""
 
                 rec = {"Employee Code": emp_code, "Employee Name": emp_name, "Department": current_dept}
                 rec.update(statuses)
+                rec.update(in_times)
+                rec.update(out_times)
                 records.append(rec)
         r += 1
 
@@ -530,6 +571,60 @@ if uploaded_file is not None:
                 st.rerun()
             except Exception as e:
                 st.error(f"Sync failed: {e}")
+
+    # ---- GreytHR swipe push ----
+    gt_col1, gt_col2 = st.columns([1, 2.4])
+    with gt_col1:
+        preview_clicked = st.button("📤 Preview push to GreytHR", use_container_width=True)
+    with gt_col2:
+        st.caption("Builds in/out swipe records from this week's InTime/OutTime and previews them before anything is sent to GreytHR.")
+
+    if preview_clicked:
+        if not GT_API_ID or not GT_PRIVATE_KEY_PEM:
+            st.error(
+                "GreytHR isn't configured yet. Add `secret_access_key` under a `[greythr]` section in "
+                "`.streamlit/secrets.toml`, and place the private key file at "
+                f"`{GT_PRIVATE_KEY_PATH}` (see `.streamlit/secrets.toml.example`)."
+            )
+        elif not day_dates:
+            st.error(
+                "Couldn't work out this week's calendar dates from the report header "
+                f"('{meta['week_start']}' to '{meta['week_end']}'), so swipes can't be dated."
+            )
+        else:
+            swipes, preview_rows = greythr_sync.build_swipes(df, day_labels, day_dates, door_name=GT_DOOR_NAME)
+            if not swipes:
+                st.warning("No employees have both an In and Out time recorded for this week, so there's nothing to push.")
+            st.session_state["gt_pending_swipes"] = swipes
+            st.session_state["gt_pending_preview"] = preview_rows
+            st.session_state["gt_pending_week"] = (meta["week_start"], meta["week_end"])
+
+    gt_pending_week = st.session_state.get("gt_pending_week")
+    if gt_pending_week == (meta["week_start"], meta["week_end"]) and st.session_state.get("gt_pending_swipes"):
+        pending_swipes = st.session_state["gt_pending_swipes"]
+        pending_preview = st.session_state["gt_pending_preview"]
+        st.info(f"Ready to push **{len(pending_swipes)} swipe records** ({len(pending_preview)} in/out day pairs) to `{GT_DOMAIN}`.")
+        st.dataframe(pd.DataFrame(pending_preview), use_container_width=True, height=min(300, 45 + 35 * len(pending_preview)))
+
+        confirm_col1, confirm_col2 = st.columns([1, 2.4])
+        with confirm_col1:
+            confirm_clicked = st.button("✅ Confirm & push to GreytHR", type="primary", use_container_width=True)
+        with confirm_col2:
+            st.caption("This writes directly to GreytHR's attendance records. Double-check the preview above first.")
+
+        if confirm_clicked:
+            try:
+                with st.spinner(f"Pushing {len(pending_swipes)} swipes to GreytHR..."):
+                    results = greythr_sync.push_swipes(GT_API_ID, GT_DOMAIN, GT_PRIVATE_KEY_PEM, pending_swipes)
+                st.success(f"Pushed {len(pending_swipes)} swipes to GreytHR in {len(results)} batch(es).")
+                for r in results:
+                    if r.get("invalid_records"):
+                        st.warning(f"Batch {r['batch']}: GreytHR flagged some records as invalid: {r['invalid_records']}")
+                del st.session_state["gt_pending_swipes"]
+                del st.session_state["gt_pending_preview"]
+                del st.session_state["gt_pending_week"]
+            except Exception as e:
+                st.error(f"Push failed: {e}")
 
     st.write("")
 

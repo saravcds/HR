@@ -10,6 +10,7 @@ per day), with a one-click Excel export.
 attendance_app/
 ├── app.py                          # the Streamlit application
 ├── sharepoint_sync.py              # Leave/WFH SharePoint fetch + parsing
+├── greythr_sync.py                 # GreytHR swipe push
 ├── requirements.txt                # Python dependencies
 ├── .streamlit/
 │   └── secrets.toml.example        # copy to secrets.toml and fill in
@@ -76,7 +77,13 @@ This opens the app in your browser automatically (usually
    it onto the grid — leave days show the leave type (EL/SL/RH/...) in blue,
    WFH days show "WFH" in purple. See **SharePoint sync setup** below before
    using this the first time.
-4. Click **"Download report as Excel"** to save a formatted `.xlsx` copy of
+4. Click **"📤 Preview push to GreytHR"** to build in/out swipe records from
+   this week's InTime/OutTime data and preview them before anything is sent.
+   Review the preview table, then click **"✅ Confirm & push to GreytHR"** to
+   actually send them. See **GreytHR push setup** below before using this the
+   first time — this writes directly to GreytHR's attendance records, so the
+   preview step is there to double-check before it happens.
+5. Click **"Download report as Excel"** to save a formatted `.xlsx` copy of
    the (filtered) report to your computer.
 
 ## SharePoint sync setup (one-time)
@@ -112,6 +119,45 @@ link — open the link in a browser, enter the code, and sign in. Once
 approved, the app fetches both files and merges them into the grid for the
 currently loaded week only. The result stays applied while you filter or
 re-download until you upload a different week or click Sync again.
+
+## GreytHR push setup (one-time)
+
+The push button converts each employee's daily InTime/OutTime (from the
+uploaded attendance export) into GreytHR "swipe" records — one in-punch and
+one out-punch per day worked — and posts them to GreytHR's **ASCA (Attendance
+Swipe Capture API)**: `https://caridigisystems.greythr.com/v2/attendance/asca/swipes`,
+door name `Door 1`. Full spec:
+https://admin-help.greythr.com/admin/answers/142773372
+
+Auth for this API isn't a bearer token — each request is signed with an RSA
+private key (SHA1withRSA over the raw swipes string, base64-encoded) and sent
+as three form fields: `id` (your GreytHR API key), `swipes`, and `sign`.
+
+1. In the project folder, copy `.streamlit/secrets.toml.example` to
+   `.streamlit/secrets.toml` (if you haven't already for SharePoint) and add:
+   ```toml
+   [greythr]
+   secret_access_key = "your-greythr-api-id-here"
+   private_key_pem = """
+   -----BEGIN PRIVATE KEY-----
+   ...paste the full .pem file GreytHR gave you...
+   -----END PRIVATE KEY-----
+   """
+   ```
+   `.streamlit/secrets.toml` is gitignored, so it stays local to your machine.
+   If deploying to Streamlit Community Cloud, paste this same `[greythr]`
+   block into that app's Settings → Secrets (same as the SharePoint section).
+2. Employee codes in the attendance export (e.g. `CDS007`) are sent as-is as
+   the GreytHR employee identifier — this assumes they already match
+   GreytHR's own employee ID field.
+3. Days where either InTime or OutTime is blank (absent, week off, etc.) are
+   skipped automatically — only days with both a recorded in- and out-time
+   generate swipes.
+4. If an out-time is earlier than the in-time (an overnight shift), the
+   out-punch hour is bumped past 24 on the same calendar date (e.g.
+   `T25:30:00`), matching GreytHR's documented convention for that case.
+5. GreytHR's own sample code treats a **200 status with an empty response
+   body** as success — any non-empty body is treated as an error message.
 
 ## 4. Using Claude Code inside VS Code to customize this app
 
