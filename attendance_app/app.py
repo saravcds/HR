@@ -22,6 +22,7 @@ from openpyxl.utils import get_column_letter
 
 import sharepoint_sync
 import greythr_sync
+import graph_auth
 
 # --------------------------------------------------------------------------
 # PAGE CONFIG
@@ -527,7 +528,16 @@ if uploaded_file is not None:
                 f"{sp_sync_meta['leave_count']} leave entries, {sp_sync_meta['wfh_count']} WFH entries applied for this week."
             )
         else:
-            st.caption("Not yet synced for this week. Click Sync to pull Leave & WFH data from SharePoint (you'll sign in with your Microsoft account).")
+            sp_has_session = False
+            if SP_CLIENT_ID and SP_TENANT_ID:
+                try:
+                    sp_has_session = graph_auth.has_saved_session(graph_auth.get_app(SP_CLIENT_ID, SP_TENANT_ID)[0])
+                except Exception:
+                    sp_has_session = False
+            if sp_has_session:
+                st.caption("Not yet synced for this week. Click Sync to pull Leave & WFH data from SharePoint (using your saved Microsoft sign-in).")
+            else:
+                st.caption("Not yet synced for this week. Click Sync to pull Leave & WFH data from SharePoint (you'll sign in with your Microsoft account).")
 
     if sync_clicked:
         if not SP_CLIENT_ID or not SP_TENANT_ID:
@@ -542,11 +552,14 @@ if uploaded_file is not None:
             )
         else:
             try:
-                with st.spinner("Starting Microsoft sign-in..."):
-                    msal_app, flow = sharepoint_sync.start_device_flow(SP_CLIENT_ID, SP_TENANT_ID)
-                st.info(flow["message"])
-                with st.spinner("Waiting for you to complete sign-in in the browser..."):
-                    token = sharepoint_sync.complete_device_flow(msal_app, flow)
+                msal_app, token_cache = graph_auth.get_app(SP_CLIENT_ID, SP_TENANT_ID)
+                token = graph_auth.try_silent(msal_app, token_cache, sharepoint_sync.GRAPH_SCOPES)
+                if not token:
+                    with st.spinner("Starting Microsoft sign-in..."):
+                        flow = graph_auth.start_device_flow(msal_app, sharepoint_sync.GRAPH_SCOPES)
+                    st.info(flow["message"])
+                    with st.spinner("Waiting for you to complete sign-in in the browser..."):
+                        token = graph_auth.complete_device_flow(msal_app, token_cache, flow)
                 with st.spinner("Fetching Leave Tracker and WFH Tracker from SharePoint..."):
                     site_id = sharepoint_sync.get_site_id(token, SP_HOSTNAME, SP_SITE_PATH)
                     leave_bytes = sharepoint_sync.fetch_file_bytes(token, site_id, SP_LEAVE_FILE)

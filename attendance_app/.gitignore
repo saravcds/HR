@@ -5,6 +5,7 @@ venv/
 env/
 .streamlit/secrets.toml
 .streamlit/*.pem
+.streamlit/msal_token_cache.bin
 *.pem
 .claude/
 *.xlsx

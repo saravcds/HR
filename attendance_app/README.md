@@ -8,9 +8,12 @@ per day), with a one-click Excel export.
 
 ```
 attendance_app/
-├── app.py                          # the Streamlit application
+├── app.py                          # the Streamlit application (weekly report)
+├── pages/
+│   └── 2_Signin_Tracker.py         # Teams sign-in / attendance tracker page
 ├── sharepoint_sync.py              # Leave/WFH SharePoint fetch + parsing
 ├── greythr_sync.py                 # GreytHR swipe push
+├── entra_signins.py                # Entra ID sign-in log lookup (Graph API)
 ├── requirements.txt                # Python dependencies
 ├── .streamlit/
 │   └── secrets.toml.example        # copy to secrets.toml and fill in
@@ -158,6 +161,38 @@ as three form fields: `id` (your GreytHR API key), `swipes`, and `sign`.
    `T25:30:00`), matching GreytHR's documented convention for that case.
 5. GreytHR's own sample code treats a **200 status with an empty response
    body** as success — any non-empty body is treated as an error message.
+
+## Teams Sign-in Tracker (Entra ID sign-in logs)
+
+The sidebar has a second page, **Signin Tracker**, for tracking remote
+employees who work only through Microsoft Teams. Give it a list of employee
+UPNs/emails and a date range, and it queries Microsoft Entra ID's sign-in
+logs (via Microsoft Graph) for each person, then summarizes the first and
+last sign-in per day as an attendance proxy (it's not authoritative — a
+Teams sign-in means the device authenticated to Microsoft 365, not that the
+person worked the entire time in between).
+
+This reuses the **same app registration** as the SharePoint sync (same
+`client_id`/`tenant_id` in `secrets.toml`), but needs extra permissions and
+a directory role:
+
+1. In [entra.microsoft.com](https://entra.microsoft.com) → **App
+   registrations**, open the same app used for SharePoint sync. Under **API
+   permissions**, add **Microsoft Graph → Delegated → `AuditLog.Read.All`**
+   and **`User.Read.All`**. An admin must click **"Grant admin consent"** —
+   these are sensitive permissions and normal users can't consent to them.
+2. The Microsoft account that clicks **"Sign in & fetch sign-in logs"** each
+   time needs a directory role that can read *other users'* sign-in logs —
+   e.g. **Reports Reader**, **Security Reader**, **Global Reader**, or an
+   admin role. A plain user account can only see its own sign-ins.
+3. The tenant needs an **Azure AD Premium P1 or P2** license — the
+   `auditLogs/signIns` API Microsoft Graph endpoint returns an error on
+   tenants without one, even if the requesting user has the right role.
+4. By default sign-in logs are retained ~7–30 days depending on license, so
+   pick a date range within that window.
+
+Like the SharePoint sync, this uses a device-code sign-in (a code + link
+shown in the app) — no password or token is stored by the app.
 
 ## 4. Using Claude Code inside VS Code to customize this app
 

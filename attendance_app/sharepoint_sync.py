@@ -13,7 +13,6 @@ import re
 from datetime import date, datetime
 from urllib.parse import quote
 
-import msal
 import pandas as pd
 import requests
 
@@ -22,28 +21,7 @@ GRAPH_SCOPES = ["https://graph.microsoft.com/Sites.Read.All", "https://graph.mic
 
 
 # --------------------------------------------------------------------------
-# Auth (device-code flow, interactive, per click)
-# --------------------------------------------------------------------------
-def start_device_flow(client_id: str, tenant_id: str):
-    """Kick off a device-code sign-in. Returns (msal_app, flow_dict)."""
-    authority = f"https://login.microsoftonline.com/{tenant_id}"
-    app = msal.PublicClientApplication(client_id, authority=authority)
-    flow = app.initiate_device_flow(scopes=GRAPH_SCOPES)
-    if "user_code" not in flow:
-        raise RuntimeError(flow.get("error_description", "Could not start Microsoft sign-in."))
-    return app, flow
-
-
-def complete_device_flow(app: msal.PublicClientApplication, flow: dict) -> str:
-    """Blocks until the user finishes signing in (or the code expires). Returns an access token."""
-    result = app.acquire_token_by_device_flow(flow)
-    if "access_token" not in result:
-        raise RuntimeError(result.get("error_description", "Sign-in failed or was not completed in time."))
-    return result["access_token"]
-
-
-# --------------------------------------------------------------------------
-# Graph file access
+# Graph file access  (auth itself lives in graph_auth.py, shared across the app)
 # --------------------------------------------------------------------------
 def get_site_id(token: str, hostname: str, site_path: str) -> str:
     url = f"{GRAPH_BASE}/sites/{hostname}:{site_path}"
